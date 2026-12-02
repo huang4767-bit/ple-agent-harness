@@ -1,0 +1,15 @@
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+name: ple-harness
+# Phase 5 picks the model from dev-set runs. Candidates in order (RESEARCH.md):
+# google-cloud/gemini-4-neon, google-cloud/claude-opus-5-5, google-cloud/gemini-4-carbon.
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  # full = inventory, plan, work, check, verify; single = the plain agent loop
+  PLE_MODE: "full"
+  PLE_VERIFY_ROUNDS: "2"
+  COMPACT_AT_TOKENS: "150000"
