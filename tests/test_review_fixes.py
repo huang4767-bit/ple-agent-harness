@@ -17,6 +17,7 @@ def test_passed_accepts_pass_with_trailing_words():
 def test_passed_rejects_problem_lists():
   assert not serve._passed("1. The memo lacks the bearing check.")
   assert not serve._passed("PASS except:\n1. units missing in table 2")
+  assert not serve._passed("PASS with notes:\n- IFC units collapsed 1000x")
   assert not serve._passed("PASSWORD")
   assert not serve._passed("The memo is mostly fine but lacks units.")
 
@@ -131,3 +132,67 @@ def test_no_budget_means_no_limit():
 def test_planner_wrap_up_asks_for_the_json_block():
   assert "```json" in serve.PLANNER_WRAP_UP
   assert "PASS" in serve.VERIFIER_WRAP_UP
+
+
+def test_read_file_line_range_and_image_hint(env):
+  import core
+
+  e = env(light=True)
+  s = e.session
+  s.put("inputs/long.py", "".join(f"line_{i}\n" for i in range(1, 21)))
+  s.put("inputs/plan.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+  agent = core.Agent(s)
+  sl = run_async(agent.read_file("inputs/long.py", start_line=5, end_line=8))
+  assert "[lines 5-8 of 20]" in sl and "line_5\n" in sl and "line_8\n" in sl
+  assert "line_4\n" not in sl and "line_9\n" not in sl
+  hint = run_async(agent.read_file("inputs/plan.png"))
+  assert "view_image" in hint and "image/png" in hint
+
+
+def test_view_image_attaches_user_multimodal_and_degrades_on_400(env):
+  import core
+
+  e = env(light=True)
+  m, s = e.model, e.session
+  s.put("inputs/plan.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+  m.script(
+      "worker",
+      reply_tools(tool_call("view_image", path="inputs/plan.png")),
+      reply_error(400, "model does not support image_url"),
+      reply_text("SUMMARY: degraded cleanly."),
+  )
+  ans = run_async(core.Agent(s).run())
+  assert ans == "SUMMARY: degraded cleanly."
+  calls = m.of("worker")
+  assert len(calls) == 3
+  # Call 1 (second request) had the image_url attached as a user message
+  img_msg = calls[1].body["messages"][-1]
+  assert img_msg["role"] == "user" and isinstance(img_msg["content"], list)
+  assert any(p.get("type") == "image_url" for p in img_msg["content"])
+  # Call 2 (retry after 400) stripped the image_url cleanly
+  retry_msg = calls[2].body["messages"][-1]
+  assert not any(
+      isinstance(p, dict) and p.get("type") == "image_url"
+      for p in (retry_msg.get("content") if isinstance(retry_msg.get("content"), list) else [])
+  )
+
+
+def test_response_input_and_marked_handle_multimodal_list(monkeypatch):
+  import core
+
+  msgs = [
+      {"role": "system", "content": "sys"},
+      {
+          "role": "user",
+          "content": [
+              {"type": "text", "text": "look"},
+              {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+          ],
+      },
+  ]
+  ri = core.response_input(msgs)
+  assert ri[1]["content"][0] == {"type": "input_text", "text": "look"}
+  assert ri[1]["content"][1] == {"type": "input_image", "image_url": "data:image/png;base64,AAA"}
+  monkeypatch.setattr(core, "CACHE_MARK", True)
+  mk = core.marked(msgs)
+  assert mk[1]["content"][-1]["cache_control"] == {"type": "ephemeral"}

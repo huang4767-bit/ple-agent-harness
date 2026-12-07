@@ -35,8 +35,8 @@ MEMO = (
     "Governing report: soil_report_revB.md.\n"
 )
 MEMO_V2 = MEMO + "\nBearing capacity check: q_allow = 215 kPa >= q_applied = 160 kPa, margin 34 %.\n"
-BUILT_IN_TOOLS = ["bash", "read_file", "write_file", "edit_file"]
-READ_ONLY_TOOLS = ["bash", "read_file"]
+BUILT_IN_TOOLS = ["bash", "read_file", "view_image", "write_file", "edit_file"]
+READ_ONLY_TOOLS = ["bash", "read_file", "view_image"]
 
 
 def plan_reply(*paths, constraint="settlement <= 25 mm (code table 3)"):

@@ -36,6 +36,7 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
@@ -72,6 +73,13 @@ DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
+KEEP_RECENT_IMAGES = 6
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+IMAGE_TOKEN_CHARS = 8_000
+IMAGE_REJECT = re.compile(
+    r"image_url|input_image|multimodal|vision|does not support images?",
+    re.I,
+)
 FINISH_MARGIN_SEC = 180
 # the longest a wrap-up summary call may take
 SUMMARY_MAX_SEC = 900
@@ -153,10 +161,11 @@ client = openai.AsyncOpenAI(
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+starts in {workdir}), read_file, view_image, write_file and edit_file. The container has no internet access.{mcp}
 
 How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
+- Read the whole task, then look at the files you were given before choosing an approach. Use view_image to inspect \
+PNG/JPEG/GIF/WebP drawings, plans, sections or rendered PDF pages directly.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
@@ -229,7 +238,24 @@ TOOLS = [
     ),
     tool(
         "read_file",
-        "Read a text file from the task container.",
+        "Read a text file from the task container. Optional 1-based start_line"
+        " and end_line read a slice of a large file without truncation.",
+        ["path"],
+        path={"type": "string"},
+        start_line={
+            "type": "integer",
+            "description": "1-based first line to read (inclusive).",
+        },
+        end_line={
+            "type": "integer",
+            "description": "1-based last line to read (inclusive).",
+        },
+    ),
+    tool(
+        "view_image",
+        "View an image file (PNG, JPEG, GIF, WebP) from the task container"
+        " visually. Use this for engineering drawings, plans, sections,"
+        " diagrams, charts, or rendered PDF pages.",
         ["path"],
         path={"type": "string"},
     ),
@@ -477,6 +503,43 @@ def drop_thinking(
   return message
 
 
+def image_mime(data: bytes) -> str | None:
+  """Returns the MIME type of a supported raster image, or None."""
+  if data.startswith(b"\x89PNG\r\n\x1a\n"):
+    return "image/png"
+  if data.startswith(b"\xff\xd8\xff"):
+    return "image/jpeg"
+  if data.startswith((b"GIF87a", b"GIF89a")):
+    return "image/gif"
+  if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    return "image/webp"
+  return None
+
+
+def _has_image(message: dict[str, Any]) -> bool:
+  content = message.get("content")
+  return isinstance(content, list) and any(
+      isinstance(p, dict) and p.get("type") == "image_url" for p in content
+  )
+
+
+def _strip_images(
+    message: dict[str, Any],
+    notice: str = "[image omitted to save context; call view_image again if needed]",
+) -> bool:
+  """Replaces image_url parts in `message` with a short text notice."""
+  if not _has_image(message):
+    return False
+  parts = []
+  for p in message["content"]:
+    if isinstance(p, dict) and p.get("type") == "image_url":
+      parts.append({"type": "text", "text": notice})
+    else:
+      parts.append(p)
+  message["content"] = parts
+  return True
+
+
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
@@ -505,9 +568,35 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      parts = list(content)
+      if isinstance(parts[-1], dict):
+        parts[-1] = {**parts[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": parts}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
+
+
+def _response_content(content: Any) -> Any:
+  """Converts Chat Completions multimodal content parts for the Responses API."""
+  if not isinstance(content, list):
+    return content
+  parts = []
+  for p in content:
+    if not isinstance(p, dict):
+      continue
+    kind = p.get("type")
+    if kind == "text":
+      parts.append({"type": "input_text", "text": p.get("text", "")})
+    elif kind == "image_url":
+      img = p.get("image_url")
+      url = img.get("url", "") if isinstance(img, dict) else str(img or "")
+      if url:
+        parts.append({"type": "input_image", "image_url": url})
+    else:
+      parts.append(p)
+  return parts
 
 
 def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -533,7 +622,10 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      items.append({
+          "role": m["role"],
+          "content": _response_content(m["content"]),
+      })
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -870,6 +962,8 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self._pending_images: list[tuple[str, str]] = []
+    self.vision_disabled = False
 
   async def run(self, prompt: str | None = None, until: float = 0) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -895,7 +989,9 @@ class Agent:
     self.set_deadline(until)
     left = self.session.time_left()
     minutes = (
-        int(max(left - self.finish_margin, 0) / 60) if left else "unlimited"
+        int(max(left - self.finish_margin, 0) / 60)
+        if left is not None
+        else "unlimited"
     )
     self.messages = [
         {
@@ -940,6 +1036,8 @@ class Agent:
       last = self.messages[-1]
       if isinstance(last.get("content"), str):
         last["content"] += "\n\n" + text
+      elif isinstance(last.get("content"), list):
+        last["content"] = list(last["content"]) + [{"type": "text", "text": text}]
       else:
         self.messages.append({"role": "user", "content": text})
     else:
@@ -1030,6 +1128,18 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self._pending_images:
+        parts: list[dict[str, Any]] = [{
+            "type": "text",
+            "text": (
+                "Image(s) requested via view_image: "
+                + ", ".join(p for p, _ in self._pending_images)
+            ),
+        }]
+        for _, url in self._pending_images:
+          parts.append({"type": "image_url", "image_url": {"url": url}})
+        self.messages.append({"role": "user", "content": parts})
+        self._pending_images.clear()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1298,11 +1408,29 @@ class Agent:
           or self.cut_unread()
       )
     return (
-        self.use_responses(error)
+        self.drop_images(error)
+        or self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
     )
+
+  def drop_images(self, error: str) -> bool:
+    """Strips inline images if a text-only endpoint rejects `image_url`."""
+    if not IMAGE_REJECT.search(error):
+      return False
+    stripped = False
+    for m in self.messages:
+      if _strip_images(
+          m,
+          "[image removed: this model endpoint does not support image input; inspect via bash]",
+      ):
+        stripped = True
+    if not stripped:
+      return False
+    self.vision_disabled = True
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -1449,18 +1577,31 @@ class Agent:
     """Estimates prompt token count at four JSON characters per token.
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+    plus encrypted reasoning whose length does not track its token count, and
+    weights inline `image_url` data URIs by `IMAGE_TOKEN_CHARS` rather than raw
+    base64 length.
 
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
+    total_chars = 0
+    for m in self.messages:
+      content = m.get("content")
+      if isinstance(content, list):
+        parts = []
+        for p in content:
+          if isinstance(p, dict) and p.get("type") == "image_url":
+            total_chars += IMAGE_TOKEN_CHARS
+          else:
+            parts.append(p)
+        m_copy = {k: v for k, v in m.items() if k not in ("output_items", "content")}
+        m_copy["content"] = parts
+        total_chars += len(json.dumps(m_copy))
+      else:
+        total_chars += len(
+            json.dumps({k: v for k, v in m.items() if k != "output_items"})
         )
-        // 4
-    )
+    return total_chars // 4
 
   async def stream(
       self,
@@ -1683,6 +1824,7 @@ class Agent:
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
+          "view_image": self.view_image,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
@@ -1743,22 +1885,75 @@ class Agent:
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
 
-  async def read_file(self, path: str) -> str:
-    """Reads a UTF-8 text file from `path` in the task container.
+  async def read_file(
+      self,
+      path: str,
+      start_line: int | None = None,
+      end_line: int | None = None,
+  ) -> str:
+    """Reads a UTF-8 text file (or a 1-based line range) from `path`.
 
     Args:
       path: File path inside the task container.
+      start_line: Optional 1-based first line (inclusive).
+      end_line: Optional 1-based last line (inclusive).
 
     Returns:
-      Decoded file contents, or a notice if the file is binary or empty.
+      Decoded file contents (or slice), or a notice if the file is an image,
+      binary, or empty.
     """
     data = await self.session.read_file(self.path(path))
+    mime = image_mime(data)
+    if mime:
+      return (
+          f"{path} is an image file ({mime}, {len(data)} bytes); call"
+          f" view_image(path={path!r}) to inspect it visually."
+      )
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    text = data.decode("utf-8", "replace")
+    if not text:
+      return "(empty file)"
+    if start_line is None and end_line is None:
+      return text
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    lo = max(1, int(start_line)) if start_line is not None else 1
+    hi = min(total, int(end_line)) if end_line is not None else total
+    if lo > total or hi < lo:
+      return f"(empty slice: requested lines {lo}-{hi} of {total})"
+    body = "".join(lines[lo - 1 : hi])
+    return f"[lines {lo}-{hi} of {total}]\n{body}"
+
+  async def view_image(self, path: str) -> str:
+    """Loads a raster image from `path` so the model sees it on the next turn."""
+    if self.vision_disabled:
+      return (
+          "view_image is unavailable because this model endpoint rejected image"
+          " inputs; inspect the file with bash (python3)."
+      )
+    data = await self.session.read_file(self.path(path))
+    mime = image_mime(data)
+    if not mime:
+      return (
+          f"error: {path} is not a supported image (PNG, JPEG, GIF, WebP;"
+          f" {len(data)} bytes)"
+      )
+    if len(data) > MAX_IMAGE_BYTES:
+      return (
+          f"error: {path} is too large ({len(data)} bytes >"
+          f" {MAX_IMAGE_BYTES}); crop or downscale it to /tmp with bash and"
+          " call view_image on the smaller file"
+      )
+    url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+    self._pending_images.append((path, url))
+    return (
+        f"loaded image {path} ({mime}, {len(data)} bytes); attached in the"
+        " next user message for visual inspection."
+    )
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -1839,11 +2034,22 @@ class Agent:
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
     ]
+    img_msgs = [
+        (n, m) for n, m in enumerate(self.messages)
+        if m["role"] == "user" and _has_image(m)
+    ]
     # with `force`, the endpoint's own count of the prompt wins when it is
     # larger: the estimate can run low
     cuts, size = [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
+    keep_imgs = 1 if force else KEEP_RECENT_IMAGES
+    for n, m in (img_msgs[:-keep_imgs] if keep_imgs else img_msgs):
+      if force and self.context_window and size <= self.compact_at():
+        break
+      if _strip_images(m):
+        size -= IMAGE_TOKEN_CHARS // 4
+        cuts.append(n)
     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
       if force and self.context_window and size <= self.compact_at():
         break
@@ -1882,7 +2088,7 @@ class Agent:
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts)
-    await self.report(notes)
+    await self.record(notes)
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"

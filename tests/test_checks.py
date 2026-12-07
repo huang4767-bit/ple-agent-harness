@@ -310,12 +310,18 @@ def test_text_like_placeholder_and_blank(d):
   tbd.write_text("cost: TBD\n")
   blank = d / "blank.txt"
   blank.write_text(" \n\t\n")
-  res = run_check([ok, todo, lorem, ins, tbd, blank])
+  py_ok = d / "ok.py"
+  py_ok.write_text("x = 1 + 2\n")
+  py_bad = d / "bad.py"
+  py_bad.write_text("def broken(:\n  pass\n")
+  res = run_check([ok, todo, lorem, ins, tbd, blank, py_ok, py_bad])
   assert res[str(ok)]["ok"] and res[str(ok)]["problem"] is None
   for p in (todo, lorem, ins, tbd):
     assert res[str(p)]["ok"] is True
     assert res[str(p)]["problem"].startswith("contains placeholder text")
   assert not res[str(blank)]["ok"]
+  assert res[str(py_ok)]["ok"] and res[str(py_ok)]["problem"] is None
+  assert not res[str(py_bad)]["ok"] and "syntax error" in res[str(py_bad)]["problem"]
 
 
 def test_unknown_extension_and_odd_paths(d):

@@ -1,0 +1,75 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-04T12:00:34Z",
+  "harness": {
+    "name": "ple-harness",
+    "model_api": "openai-compatible/DeepSeek-Flash",
+    "tree": "6165a77797ae940e9a05fcdf98757d271a8da00e57cb0bc93b4276c963cf0983",
+    "files": {
+      ".gitattributes": "100644 6313b56c57848efce05faa7aa7e901ccfc2886ea",
+      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 9bbd4d048bc930f8c757c57830128966389ab49b",
+      "checks.py": "100644 4044320af94b85399be388b1187c90070b731451",
+      "core.py": "100644 356884246e53302fd66a77c9b1cc75b65a0b214e",
+      "inventory.py": "100644 b3b8370bcc6820b387f6e563f269c1b77d271944",
+      "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "serve.py": "100644 b913b04b8931945f7ae388460fb8ed6e86e5a6c9",
+      "submission.yaml": "100644 0e2ee8ced080e53ef2ed564a10ace823deb3b9ce",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
+      "tests/conftest.py": "100644 6711d382df581836d2ff15023775e80a30dc6f8d",
+      "tests/fakes.py": "100644 9d79c9a4763e3700364276f5409a3fc479627b27",
+      "tests/test_checks.py": "100644 bfd54534352a35ec2293c13814ecac7b1b207a40",
+      "tests/test_e2e.py": "100644 480538f1e41e7dddc76d9d5a015f5dce4f6cc5a8",
+      "tests/test_inventory.py": "100644 999de0602cbac2fe55e386ef44f2a8c4e9e5e59e",
+      "tests/test_review_fixes.py": "100644 84bacebe741a1d9f0df3456c3528489909b468c4"
+    },
+    "commit": "cc52f87391bd9514fc628c61b27d3c0431bbcb00",
+    "dirty": false
+  },
+  "tasks": {
+    "data-center-site-model": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "data-center-unlimited",
+      "trial": "data-center-site-model__3DAhJu3",
+      "ended": "ok",
+      "reward": 1.0,
+      "tree": "414b122f701b51e75d6627e5df7ea2d91101392bf12c31ac9efd7c18e29f59b7",
+      "files": {
+        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "2549a96c32e7b176b8e08a5486619e4002283030"
+      },
+      "final_message": "7b36992056b93a930cdfbb546f4b91a9d6799623",
+      "deleted": [],
+      "skipped": []
+    },
+    "data-hall-mep-routing": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "data-hall-mep-routing-run4",
+      "trial": "data-hall-mep-routing__Rc6RK9g",
+      "ended": "ok",
+      "reward": 0.923077,
+      "tree": "6165a77797ae940e9a05fcdf98757d271a8da00e57cb0bc93b4276c963cf0983",
+      "files": {
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "eab33df8bb231fe0ccb9c0bb412023037fb51422"
+      },
+      "final_message": "304c959b54b882fb970a08bfdf4abffc03edb767",
+      "deleted": [],
+      "skipped": []
+    },
+    "wind-diaphragm-shear": {
+      "run": "wind-diaphragm-shear-run1",
+      "trial": "wind-diaphragm-shear__9wc7Wuv",
+      "ended": "ok",
+      "reward": 0.226984,
+      "tree": "6165a77797ae940e9a05fcdf98757d271a8da00e57cb0bc93b4276c963cf0983",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "ca1dd1cbe443368a37f8fadc79059ec1dfb6ce3f"
+      },
+      "final_message": "f45e5e38b354e420749832f798f69284a4ec7640",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}

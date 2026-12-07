@@ -81,8 +81,10 @@ INVENTORY_CHARS = 12_000
 COMMAND_SEC = 90
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
-access. Your tools act inside the container (bash starts in {workdir}); use them to read the task's files, but do not \
-create, change or delete any file of the task (scratch files go under /tmp).{mcp}
+access. Your tools act inside the container (bash starts in {workdir}); use them to read the task's files (use \
+view_image directly on PNG/JPEG drawings, plans, sections, or rendered PDF pages instead of ASCII-art scripts, and \
+crop zoomed regions to /tmp + view_image for fine labels), but do not create, change or delete any file of the task \
+(scratch files go under /tmp).{mcp}
 
 Work out, from the task and its files:
 - every deliverable: its exact path and file name, its format, and everything it must contain;
@@ -100,11 +102,15 @@ this shape (paths absolute):
   "governing_documents": ["file and why it governs"]}}"""
 
 WORKER = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+starts in {workdir}), read_file (supports start_line/end_line for large files), view_image, write_file and edit_file. \
+The container has no internet access.{mcp}
 
 How to work:
 - Read the whole task, then the plan and checklist you are given. Follow the plan, and correct it where the files \
 show it is wrong.
+- When inputs include images or drawings (.png, .jpg, rendered PDF pages), inspect them directly with view_image \
+(and crop zoomed regions to /tmp with python3 + view_image when reading fine dimensions, callouts, or coordinates) \
+instead of writing ASCII-art or ad-hoc OCR scripts.
 - Use the governing revision of each document; superseded drafts and distractor files are common.
 - Compute every number with code (python3), not by hand, and carry units through. Quote the clause, table or page \
 you take each limit or coefficient from.
@@ -114,8 +120,16 @@ credit for that deliverable. Check each one explicitly and state the margin.
 complete version early, then improve it.
 - Produce office and binary formats (docx, xlsx, pdf, dxf, ifc, ...) with code and the libraries in the container, so \
 they are real files of that format. Never leave placeholders (TODO, TBD).
-- Before you finish, open every deliverable again and check that it is complete, readable and consistent with your \
-numbers.
+- Before you finish, open every deliverable again and verify the actual generated output, not just in-memory arrays: \
+if a deliverable is a generator script (e.g. a .py that builds an .ifc, .dxf, .pdf or .xlsx), run it headless into \
+/tmp and re-read the produced file independently. For IFC/3D models, always run ifcopenshell.validate(..., \
+express_rules=True), compute real world-space SI bounding boxes via ifcopenshell.geom.create_shape with \
+use-world-coords=True (note: raw IfcCartesianPoint uses project units, whereas ifcopenshell.api placement matrices \
+take metres and convert), and run independent 3D clash detection with ifcopenshell.geom.tree populated using LOCAL \
+geometry (default geom.settings(), WITHOUT use-world-coords=True, because the tree applies placements itself) \
+checking BOTH clash_intersection_many(tolerance=0.002) AND clash_collision_many(allow_touching=False). Leave an \
+explicit small clearance gap (e.g. 5-20 mm, well within any joint tolerance) at segment joints and between equipment \
+and walls so zero-gap touching faces do not trigger collision failures.
 - You have about {minutes} minutes for this step; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a concise summary of each deliverable (its path), the key \
@@ -123,12 +137,21 @@ results with units, the governing documents you used, and each hard constraint w
 together with your files."""
 
 VERIFIER = """You are an independent checking engineer. Another engineer did a task in a Linux container; your tools \
-act inside it (bash starts in {workdir}). Do not create, change or delete any file of the task (scratch files go under /tmp), and do not use tools that \
+act inside it (bash starts in {workdir}; read_file supports start_line/end_line; view_image inspects drawings/images). \
+Do not create, change or delete any file of the task (scratch files go under /tmp), and do not use tools that \
 send, create or modify anything.{mcp}
 
 You get the task, the plan with its checklist, the engineer's summary, and an automatic file check. Then:
-- Open every deliverable: is it at the exact path, in the format asked, complete, without placeholders?
-- Check each item the task asks for, one by one.
+- Open every deliverable (read long files in full using start_line/end_line): is it at the exact path, in the format \
+asked, complete, without placeholders?
+- If a deliverable is a generator script (.py producing .ifc/.dxf/.pdf/.xlsx), execute it headless into /tmp and \
+inspect the actual generated output file rather than trusting script stdout or in-memory self-checks.
+- For IFC/CAD/3D models, re-open the saved IFC with ifcopenshell, run validate(..., express_rules=True), check real \
+SI world-space bounding boxes via ifcopenshell.geom.create_shape (use-world-coords=True, catching any 1000x unit or \
+placement-scale mismatch), and run independent 3D clash checks via ifcopenshell.geom.tree populated with LOCAL \
+geometry (default geom.settings(), NOT use-world-coords=True) running BOTH clash_intersection_many(tolerance=0.002) \
+AND clash_collision_many(allow_touching=False) so zero-gap touching overlaps are caught too.
+- Check each item the task asks for, one by one, cross-checking drawings directly with view_image where applicable.
 - Recompute the key numbers yourself with python3 from the source files, and compare.
 - Check every hard constraint (safety, code compliance, feasibility) against its limit and source clause.
 - Check that the governing revision of each input was used.
@@ -154,13 +177,13 @@ def _passed(verdict: str) -> bool:
   """Whether a verifier reply names no problems.
 
   "PASS", "PASS - all verified." and an empty reply pass; a reply that does not
-  start with PASS, or that lists numbered problems, does not.
+  start with PASS, or that lists numbered/bulleted problems, does not.
   """
   if not verdict.strip():
     return True
   if not re.match(r"\W*PASS\b", verdict, re.I):
     return False
-  return not re.search(r"^\s*\d+[.)]\s", verdict, re.M)
+  return not re.search(r"^\s*(?:\d+[.)]|[-*\u2022])\s", verdict, re.M)
 
 
 PLANNER_WRAP_UP = (
@@ -173,10 +196,12 @@ VERIFIER_WRAP_UP = (
 )
 FIX_PROMPT = (
     "\n\nFix the findings that are right, and leave your work as it is where a"
-    " finding is wrong. Then open the deliverables again. Finally reply with the"
-    " complete final summary, self-contained, replacing your previous one (each"
-    " deliverable with its path, key results with units, governing documents,"
-    " hard constraints with margins); do not mention this review."
+    " finding is wrong. After editing any generator script, re-run it so its"
+    " generated output file is updated on disk, then open the deliverables"
+    " again. Finally reply with the complete final summary, self-contained,"
+    " replacing your previous one (each deliverable with its path, key results"
+    " with units, governing documents, hard constraints with margins); do not"
+    " mention this review."
 )
 # the fix in the last round wraps up this long before the deadline, so its
 # final summary has time to finish
@@ -273,7 +298,7 @@ class Run:
     planner = core.Agent(
         self.session,
         PLANNER,
-        ("bash", "read_file"),
+        ("bash", "read_file", "view_image"),
         final=False,
         name="planner",
         wrap_up=PLANNER_WRAP_UP,
@@ -320,7 +345,7 @@ class Run:
     verifier = core.Agent(
         self.session,
         VERIFIER,
-        ("bash", "read_file"),
+        ("bash", "read_file", "view_image"),
         final=False,
         mcp_from=worker,
         name="verifier",
@@ -440,6 +465,37 @@ class Run:
       session.final_message = summary or session.final_message
     if USE_CHECK and self.paths:
       self.results = await self.check()
+      # If the final fix round left a deterministic file/format/IFC clash
+      # failure and time/budget remain, give the worker one fast repair pass.
+      problems = checks.describe_problems(
+          self.results, self.baseline if self.plan_paths else None
+      )
+      broken = any(not r.get("ok") for r in self.results)
+      left = self.left()
+      if (
+          broken
+          and problems
+          and not core.over_budget(session)
+          and (left is None or left - core.FINISH_MARGIN_SEC >= MIN_ROUND_SEC)
+      ):
+        worker.answer = worker.answer or summary
+        before = worker.answer
+        fix_until = (
+            min(LAST_SUMMARY_SEC, left / 4) if left else 0.0
+        )
+        try:
+          await worker.follow_up(
+              f"The automatic file check found:\n{problems}" + FIX_PROMPT,
+              fix_until,
+          )
+        except taskbridge.Cancelled:
+          raise
+        except Exception as exc:  # pylint: disable=broad-except
+          await session.log(f"final check repair failed: {exc!r}")
+        if worker.answer and worker.answer != before:
+          summary = worker.answer
+        session.final_message = summary or session.final_message
+        self.results = await self.check()
     return self.final_message(summary or session.final_message)
 
   def final_message(self, summary: str) -> str:

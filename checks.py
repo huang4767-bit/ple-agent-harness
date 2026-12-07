@@ -169,7 +169,7 @@ def likely_outputs(instruction, paths, workdir="/app"):
 
 
 CHECK_SCRIPT = r'''
-import base64, csv, io, json, os, re, stat, sys, zipfile
+import base64, csv, io, json, os, re, stat, subprocess, sys, time, zipfile
 PH = re.compile(r"\bTODO\b|\bTBD\b|lorem ipsum|\[insert", re.I)
 TEXTLIKE = ("md", "txt", "html", "xml", "yaml", "yml", "tex", "py", "csv")
 OFFICE = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml",
@@ -233,12 +233,143 @@ def v_text(p, size, kind):
     csv.field_size_limit(1 << 24)
     if not any(any(c.strip() for c in row) for row in csv.reader(io.StringIO(text))):
       return False, "csv has no rows"
+  if kind == "py" and size <= SCAN:
+    try:
+      compile(text, p, "exec")
+    except SyntaxError as e:
+      return False, "python syntax error at line %s: %s" % (e.lineno, e.msg)
   return True, warn(text)
 def v_ifc(p, size, kind):
   if not head(p, 4096).lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"ISO-10303-21"):
     return False, "not an IFC/STEP file (no ISO-10303-21 header)"
   if kind == "ifc" and b"END-ISO-10303-21" not in tail(p, 8192):
     return False, "IFC truncated (no END-ISO-10303-21)"
+  if kind != "ifc" or size <= 200:
+    return True, None
+  try:
+    import ifcopenshell
+    import ifcopenshell.geom
+    import ifcopenshell.util.placement
+    import ifcopenshell.util.unit
+    import ifcopenshell.validate
+  except Exception:
+    return True, None
+  try:
+    model = ifcopenshell.open(p)
+  except Exception as e:
+    return False, ("ifcopenshell cannot open IFC: %s" % e)[:200]
+  try:
+    logger = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(model, logger, express_rules=True)
+    if logger.statements:
+      first = str(logger.statements[0].get("message", logger.statements[0]))[:120]
+      return False, "IFC express_rules failed (%d error(s), first: %s)" % (
+          len(logger.statements), first)
+  except Exception:
+    pass
+  try:
+    unit_scale = float(ifcopenshell.util.unit.calculate_unit_scale(model) or 1.0)
+    settings = ifcopenshell.geom.settings()
+    settings.set("use-world-coords", True)
+    skip = ("IfcSpatialStructureElement", "IfcOpeningElement", "IfcFeatureElement")
+    prods = [e for e in model.by_type("IfcProduct")
+             if e.Representation and not any(e.is_a(s) for s in skip)]
+    if prods:
+      t0 = time.monotonic()
+      lo = [float("inf")] * 3
+      hi = [float("-inf")] * 3
+      plo = [float("inf")] * 3
+      phi = [float("-inf")] * 3
+      n_geom = 0
+      n_placed = 0
+      for prod in prods[:400]:
+        if time.monotonic() - t0 > 12.0:
+          break
+        try:
+          shp = ifcopenshell.geom.create_shape(settings, prod)
+          v = shp.geometry.verts
+          if not v or len(v) < 3:
+            continue
+          xs, ys, zs = v[0::3], v[1::3], v[2::3]
+          lo[0] = min(lo[0], min(xs)); hi[0] = max(hi[0], max(xs))
+          lo[1] = min(lo[1], min(ys)); hi[1] = max(hi[1], max(ys))
+          lo[2] = min(lo[2], min(zs)); hi[2] = max(hi[2], max(zs))
+          n_geom += 1
+          if prod.ObjectPlacement:
+            mat = ifcopenshell.util.placement.get_local_placement(prod.ObjectPlacement)
+            px, py, pz = float(mat[0][3]) * unit_scale, float(mat[1][3]) * unit_scale, float(mat[2][3]) * unit_scale
+            plo[0] = min(plo[0], px); phi[0] = max(phi[0], px)
+            plo[1] = min(plo[1], py); phi[1] = max(phi[1], py)
+            plo[2] = min(plo[2], pz); phi[2] = max(phi[2], pz)
+            n_placed += 1
+        except Exception:
+          continue
+      if n_geom == 0:
+        return False, "IFC has %d geometric products but 0 valid tessellated shapes" % len(prods)
+      dx, dy, dz = hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]
+      if n_geom >= 5 and max(dx, dy, dz) < 0.1:
+        return False, (
+            "IFC world geometry collapsed (span %.4f x %.4f x %.4f m, unit_scale=%g): "
+            "likely unit/placement mismatch" % (dx, dy, dz, unit_scale)
+        )
+      if n_placed >= 5:
+        pdx, pdy, pdz = phi[0] - plo[0], phi[1] - plo[1], phi[2] - plo[2]
+        if 1e-6 < max(pdx, pdy, pdz) < 0.1 and max(dx, dy, dz) > 1.0:
+          return False, (
+              "IFC ObjectPlacement translations collapsed (placement span %.4f x %.4f x %.4f m "
+              "vs geometry span %.2f x %.2f x %.2f m, unit_scale=%g): likely metre values "
+              "written into raw IfcCartesianPoint under MILLI METRE project units"
+              % (pdx, pdy, pdz, dx, dy, dz, unit_scale)
+          )
+  except Exception:
+    pass
+  try:
+    clash_code = (
+        "import json, sys, ifcopenshell, ifcopenshell.geom\n"
+        "m = ifcopenshell.open(sys.argv[1])\n"
+        "elems = [e for e in m.by_type('IfcElement') "
+        "if e.Representation and not e.is_a('IfcFeatureElement')]\n"
+        "if len(elems) > 600 or len(elems) < 2:\n"
+        "  print('[]'); raise SystemExit(0)\n"
+        "s = ifcopenshell.geom.settings()\n"
+        "tree = ifcopenshell.geom.tree()\n"
+        "it = ifcopenshell.geom.iterator(s, m, 1, include=elems)\n"
+        "if it.initialize():\n"
+        "  while True:\n"
+        "    tree.add_element(it.get())\n"
+        "    if not it.next(): break\n"
+        "by_gid = {e.GlobalId: e for e in elems}\n"
+        "skip = ('IfcSlab', 'IfcCovering')\n"
+        "found = {}\n"
+        "for res in (\n"
+        "  tree.clash_intersection_many(elems, elems, tolerance=0.002, check_all=False),\n"
+        "  tree.clash_collision_many(elems, elems, allow_touching=False),\n"
+        "):\n"
+        "  for c in res:\n"
+        "    a_id, b_id = c.a.get_argument(0), c.b.get_argument(0)\n"
+        "    ea, eb = by_gid.get(a_id), by_gid.get(b_id)\n"
+        "    if ea and eb and (any(ea.is_a(t) for t in skip) or any(eb.is_a(t) for t in skip)):\n"
+        "      continue\n"
+        "    k = tuple(sorted((a_id, b_id)))\n"
+        "    if k not in found:\n"
+        "      found[k] = '%s x %s' % (c.a.get_argument(2) or c.a.is_a(), c.b.get_argument(2) or c.b.is_a())\n"
+        "print(json.dumps(list(found.values())[:25]))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", clash_code, p],
+        capture_output=True, text=True, timeout=25,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+      clashes = json.loads(proc.stdout.strip().splitlines()[-1])
+      if clashes:
+        sample = "; ".join(clashes[:8])
+        return False, (
+            "IFC 3D clash check found %d colliding/touching pair(s) "
+            "(clash_intersection_many + clash_collision_many(allow_touching=False)): %s"
+            % (len(clashes), sample)
+        )
+  except Exception:
+    pass
   return True, None
 def v_dxf(p, size, kind):
   if b"SECTION" not in head(p, 262144):

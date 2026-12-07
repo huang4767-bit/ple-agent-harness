@@ -1,8 +1,7 @@
 # Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 name: ple-harness
-# Phase 5 picks the model from dev-set runs. Candidates in order (RESEARCH.md):
-# google-cloud/gemini-4-neon, google-cloud/claude-opus-5-5, google-cloud/gemini-4-carbon.
+# Stage 2 declared model (verified via `python -m kit models`).
 model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
